@@ -50,3 +50,20 @@ fixtures/media/new_normal_video.mp4
 # Traces captured during recording
 /test2_trace/
 /test2_trace.zip
+
+# Real passport scan (deleted) + raw WhatsApp sources — keep personal originals out
+/WhatsApp Video*.mp4
+fixtures/media/passport-scan.mp4
+# Raw dropped copies at the repo root (canonical committed copies live in fixtures/media/)
+/Passport_fake.mp4
+/Id_front.mp4
+/ID_back.mp4
+# NOTE: the owner intentionally COMMITS the test fixtures below so the suite runs
+# after a clone with only a .env added (see README "Pull and run"):
+#   fixtures/media/{face-capture,face-verify,passport-fake,id-front,id-back}.mp4
+#   fixtures/media/event-qr.png
+# The large fake-device face.y4m stays ignored — it auto-generates on first run.
+# Saved SDK session (persisted credentials) — never commit
+.sdk-state.json
+# Throwaway storageState used by exploratory probes in tests/
+.no-state-probe

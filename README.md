@@ -7,10 +7,26 @@ we keep Cucumber's readable specifications alongside Playwright's fixtures,
 auto-waiting, tracing and HTML report.
 
 It also drives the biometric flows **unattended** by injecting a video/image as
-the webcam (see [Fake camera](#fake-camera-unattended-face--passport-capture)),
-and includes security testing of the face-capture liveness (see
-[`SECURITY-FINDINGS.md`](SECURITY-FINDINGS.md) and
-[`RUNNING-AI-TESTS.md`](RUNNING-AI-TESTS.md)).
+the webcam (see [Fake camera](#fake-camera-unattended-face--passport-capture)).
+
+## Pull and run (SDK journeys)
+
+The `sdk-journeys/` suite drives every Agent Kiosk journey in a single session
+(one SDK init) against `alpha-wsdk.quepass.ae`, using committed QA test fixtures
+(a face clip + document clips + an event QR). **After cloning, the only thing you
+add is `.env`:**
+
+```bash
+npm install                 # installs deps + the Chromium browser (postinstall)
+cp .env.example .env        # then fill BASE_URL / AUTH_EMAIL / AUTH_PASSWORD / CHANNEL
+npm run sdk                 # runs all journeys (headed); use npm run sdk:headless for CI
+```
+
+Run a single journey directly, e.g. `node sdk-journeys/authenticate.mjs` or
+`AUTH_DOC_TYPE=Passport node sdk-journeys/authenticate.mjs`. The fake-camera
+device file (`fixtures/media/face.y4m`) auto-generates on first run, so it is not
+committed. Document/face fixtures are the owner's QA documents — do not reuse
+them outside this test account.
 
 ## Project structure
 
@@ -54,9 +70,10 @@ and includes security testing of the face-capture liveness (see
 └── package.json
 ```
 
-> Not committed (personal / secret, gitignored): `.env`, the passport image
-> (`fixtures/media/passport-front.jpeg`), the real face clips (`source-face.mp4`,
-> `new_normal_video.mp4`), and the large generated `.y4m` files.
+> Not committed (personal / secret, gitignored): `.env`, the QA document clips
+> (`fixtures/media/passport-fake.mp4`, `id-front.mp4`, `id-back.mp4`), the face
+> clips (`face-capture.mp4`, `face-verify.mp4`), and the large generated `.y4m`
+> files. No real passport/PII is kept in the repo.
 
 ## Setup
 

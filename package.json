@@ -4,6 +4,9 @@
   "description": "BDD end-to-end test automation for QuePass, built on Playwright + Cucumber (playwright-bdd).",
   "type": "commonjs",
   "scripts": {
+    "postinstall": "playwright install chromium",
+    "sdk": "node sdk-journeys/run-all.mjs",
+    "sdk:headless": "node -e \"process.env.HEADLESS='1';import('./sdk-journeys/run-all.mjs')\"",
     "bddgen": "bddgen",
     "test": "bddgen && playwright test",
     "test:chromium": "bddgen && playwright test --project=chromium",
