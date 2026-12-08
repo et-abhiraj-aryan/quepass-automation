@@ -43,8 +43,7 @@ them outside this test account.
 │   ├── platform-registration.feature       # passport + face registration
 │   ├── platform-registration-ai.feature    # liveness test with an AI face video
 │   ├── exp-compression.feature             # liveness robustness (recompression)
-│   ├── exp-resize.feature                  # liveness robustness (resize)
-│   └── liveness-injection-guard.feature    # anti-spoof regression guard
+│   └── exp-resize.feature                  # liveness robustness (resize)
 ├── src/
 │   ├── config/
 │   │   ├── env.ts                    # Typed, validated env config (from .env)
@@ -63,8 +62,6 @@ them outside this test account.
 │   ├── ai_smile.mp4                  # AI-generated face clip (committed)
 │   ├── experiments/                  # Degraded clips for the robustness tests
 │   └── build-face.ps1 / .sh          # Regenerate the .y4m fake-webcam file
-├── RUNNING-AI-TESTS.md               # How to run the AI/liveness tests
-├── SECURITY-FINDINGS.md              # Camera-injection & liveness writeup
 ├── .env.example                      # Template — copy to .env and fill in
 ├── playwright.config.ts
 └── package.json
@@ -115,17 +112,6 @@ with a video file as a fake webcam (`--use-file-for-fake-video-capture`), and a
 camera constraints and can inject a still image (passport) or a video (face) on
 demand. Configure it via `FAKE_CAMERA_VIDEO` in `.env`; build the file with
 `fixtures/media/build-face.ps1` (or `.sh`). Details: `fixtures/media/README.md`.
-
-## Security testing
-
-- **`RUNNING-AI-TESTS.md`** — step-by-step to run the AI-video liveness test and
-  the robustness experiments.
-- **`SECURITY-FINDINGS.md`** — how a pre-recorded video is injected into face
-  capture, how the native-function tamper check is bypassed, and the server-side
-  fix.
-- **`features/liveness-injection-guard.feature`** — an anti-spoof regression that
-  passes only if an injected stream is rejected:
-  `npm run test:headed:serial -- -g "must be rejected by liveness"`
 
 ## How it is organised
 
