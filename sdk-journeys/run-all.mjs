@@ -100,9 +100,16 @@ export async function runAll({ headless = false, only = null, envPath = '.env' }
         break;
       }
     }
-    // Brief glance at the result screen, then the next iteration's home() routes
-    // back instantly (client-side, no reload).
-    await s.page.waitForTimeout(300).catch(() => {});
+    // If the journey dead-ended on the SDK error screen, leave it RIGHT NOW so it
+    // doesn't linger — click "Back to Home" if the screen offers it, otherwise go
+    // straight back to the grid (client-side, no reload). Either way the next
+    // journey continues immediately instead of starting from a stuck error page.
+    if (await s.onErrorScreen().catch(() => false)) {
+      const clicked = await s.clickBackToHome();
+      if (!clicked) await s.home();
+      console.log(`  ${name}: error screen -> ${clicked ? 'clicked "Back to Home"' : 'returned home'}`);
+    }
+    await s.page.waitForTimeout(200).catch(() => {});
     const ms = Date.now() - t0;
     const ok = !!(res && res.ok);
     const reqs = res?.reqs || [];

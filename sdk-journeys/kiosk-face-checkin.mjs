@@ -4,14 +4,18 @@
 import { runWithRetry, isMain } from './lib/session.mjs';
 import { MEDIA } from './lib/config.mjs';
 
+// Try the same zoomed-out framing kiosk-face uses instead of 'fill'.
+const KIOSK_ZOOM = 0.75;
+const KIOSK_RATE = 0.5;
+
 export async function kioskFaceCheckin(s, env) {
   await s.page.evaluate(() => window.__ensureCanvas());
-  await s.injectVideo(MEDIA.faceVideoVerify, 'fill');
+  await s.injectVideo(MEDIA.faceVideoVerify, 'contain', KIOSK_ZOOM, 0, KIOSK_RATE);
   await s.openCard('Kiosk Face Check-in');
   await s.page.waitForTimeout(1200);
   await s.chooseEvent(env.eventName);
   await s.page.waitForTimeout(800);
-  await s.injectVideo(MEDIA.faceVideoVerify, 'fill'); // re-assert once the scanner view mounts
+  await s.injectVideo(MEDIA.faceVideoVerify, 'contain', KIOSK_ZOOM, 0, KIOSK_RATE); // re-assert once the scanner view mounts
 
   await s.waitUntil(
     (h) => /checked[- ]?in|success|complete|welcome|already|Failed|error|not registered|no match/i.test(h) ||

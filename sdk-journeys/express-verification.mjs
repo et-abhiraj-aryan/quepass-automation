@@ -13,23 +13,45 @@ export async function expressVerification(s, env, docType = EXPRESS.docType) {
   await s.openCard('Express Verification');
   await s.page.waitForTimeout(1200);
 
-  // Document type (the number field stays disabled until this is chosen).
+  // Document type (the number field stays disabled until this is chosen). The
+  // option label can render with a parenthetical (e.g. "Unified Number (UN)") that
+  // an anchored exact match misses, so try exact, then a loosened label (without
+  // the "(...)"), then the option role.
+  const esc = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const bare = docType.replace(/\s*\(.*?\)\s*/g, '').trim(); // "Unified Number (UN)" -> "Unified Number"
+  const pick = async (val) => {
+    for (const loc of [
+      s.page.getByText(new RegExp(`^${esc(val)}$`, 'i')).first(),
+      s.page.getByText(new RegExp(esc(bare), 'i')).first(),
+      s.page.getByRole('option', { name: new RegExp(esc(bare), 'i') }).first(),
+    ]) {
+      if (await loc.count().catch(() => 0)) { await loc.click({ timeout: 4000 }).catch(() => {}); return true; }
+    }
+    return false;
+  };
   await s.click('Select document type', { optional: true });
   await s.page.waitForTimeout(500);
-  await s.page.getByText(new RegExp(`^${docType.replace(/[()]/g, '\\$&')}$`, 'i')).first().click({ timeout: 5000 }).catch(() => {});
+  await pick(docType);
   await s.page.waitForTimeout(500);
 
   // Passport needs a country; EID / Unified Number / GCC ID do not.
   if (/passport/i.test(docType)) {
     await s.click('Select country', { optional: true });
     await s.page.waitForTimeout(500);
-    await s.page.getByText(new RegExp(`^${doc.country}$`, 'i')).first().click({ timeout: 5000 }).catch(() => {});
+    await s.page.getByText(new RegExp(`^${esc(doc.country)}$`, 'i')).first().click({ timeout: 5000 }).catch(() => {});
     await s.page.waitForTimeout(500);
   }
 
-  // Number enables Continue. Placeholder differs per doc type, so target the
-  // now-enabled text input directly.
-  await s.page.locator('input:not([disabled])').first().fill(doc.number);
+  // Number enables Continue. The field only enables once the doc type is set, so
+  // wait for an enabled input before filling (otherwise fill times out).
+  const field = s.page.locator('input:not([disabled])').first();
+  await field.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
+  if (!(await field.count().catch(() => 0))) {
+    const opts = await s.page.getByRole('option').allInnerTexts().catch(() => []);
+    s.log(`  express: number field never enabled for "${docType}"; options=${JSON.stringify(opts)}`);
+    return { ok: false, where: 'doc-type-select', docType, hints: await s.hints(), reqs: s.newReqs };
+  }
+  await field.fill(doc.number);
   await s.page.waitForTimeout(400);
 
   // The face-liveness step auto-starts right after Continue (no camera button).

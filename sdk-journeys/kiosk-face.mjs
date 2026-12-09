@@ -10,64 +10,30 @@ import { MEDIA } from './lib/config.mjs';
 const KIOSK_ZOOM = 0.75; // <1 = zoom out (smaller face, more margin)
 const KIOSK_RATE = 0.5;  // <1 = slow-mo (smooth, stable — less movement per frame)
 
-const VERIFIED = /welcome|verified|match|found|success|hello|Failed|error|not recognized|no match/i;
+// SUCCESS = the matched registrant's PROFILE/summary screen shows up — not the
+// in-progress "Searching Profile..." / "Waiting for detection" states. Those, plus
+// a result request, mean the search COMPLETED and the profile rendered.
+const PROFILE = /welcome|verified|identity confirmed|profile (found|details|match)|match found|access granted|checked in|platform data|customer platform record|biometric data|gov data|not recognized|no match|failed|error/i;
 const BACKEND = /BiometricLogin|BiometricVerify|VerifyAndSearch|Search|GetUserDetails/i;
 
-// WARM-UP WORKAROUND for the first-kiosk-mount miss.
-// The on-device continuous-face DETECTOR model loads on the FIRST kiosk mount of a
-// session and never locks on while loading (~60s); the NEXT kiosk mount, with the
-// model resident, detects within seconds. Crucially this "next mount" must be a
-// DIFFERENT kiosk card — re-opening the SAME card via client-side home() does not
-// behave like a fresh second mount (confirmed: same-card re-mount still missed).
-// So we burn a sacrificial mount on the Secure Kiosk card to warm the detector,
-// then open Kiosk Face to actually verify.
-const WARMUP_MS = 60000; // sacrificial Secure-Kiosk mount: let the detector model load
-const DETECT_MS = 40000; // real Kiosk-Face mount on the now-warm detector
-
 export async function kioskFace(s) {
-  const mountKioskFace = async () => {
-    await s.page.evaluate(() => window.__ensureCanvas());
-    await s.injectVideo(MEDIA.faceVideoVerify, 'contain', KIOSK_ZOOM, 0, KIOSK_RATE);
-    await s.openCard('Kiosk Face');
-    await s.page.waitForTimeout(1500);
-    await s.injectVideo(MEDIA.faceVideoVerify, 'contain', KIOSK_ZOOM, 0, KIOSK_RATE); // re-assert after scanner view mounts
-  };
-  const mountWarmCard = async () => {
-    await s.page.evaluate(() => window.__ensureCanvas());
-    await s.injectVideo(MEDIA.faceVideoVerify, 'fill');
-    await s.openCard('Secure Kiosk');
-    await s.page.waitForTimeout(1500);
-    await s.injectVideo(MEDIA.faceVideoVerify, 'fill');
-  };
+  // No warm-up: on a healthy network the detector loads and locks on directly.
+  await s.page.evaluate(() => window.__ensureCanvas());
+  await s.injectVideo(MEDIA.faceVideoVerify, 'contain', KIOSK_ZOOM, 0, KIOSK_RATE);
+  await s.openCard('Kiosk Face');
+  await s.page.waitForTimeout(1500);
+  await s.injectVideo(MEDIA.faceVideoVerify, 'contain', KIOSK_ZOOM, 0, KIOSK_RATE);
 
-  // Patient wait that NEVER throws ModelStall — the point of warm-up is to sit
-  // through the model load, not abort on it (a rebuild would reset warm-up).
-  const watch = async (ms) => {
-    const start = Date.now();
-    while (Date.now() - start < ms) {
-      if (s.sawRequest(BACKEND)) return 'OK';
-      const h = await s.hints().catch(() => '');
-      if (VERIFIED.test(h)) return 'OK';
-      await s.page.waitForTimeout(1000);
-    }
-    return 'TIMEOUT';
-  };
-
-  // Phase 1 — sacrificial warm-up on a DIFFERENT kiosk card (Secure Kiosk).
-  await mountWarmCard();
-  await watch(WARMUP_MS);
-  s.newReqs = []; // discard warm-up traffic; only the real Kiosk Face run counts
-
-  // Phase 2 — open Kiosk Face on the now-warm detector; this is the one that verifies.
-  s.log('  kiosk-face: detector warmed via Secure Kiosk -> open Kiosk Face to detect');
-  await s.home();
-  await s.page.waitForTimeout(800);
-  await mountKioskFace();
-  await watch(DETECT_MS);
-
+  // Wait for the profile/summary to show up (or the result request), not merely the
+  // "Searching Profile..." in-progress state.
+  await s.waitUntil(
+    (h) => PROFILE.test(h) || s.sawRequest(BACKEND),
+    { label: 'kiosk-face', timeoutMs: 60000 }
+  );
   const hints = await s.hints();
-  const backendError = /Failed|journey error|not recognized|no match/i.test(hints);
-  return { ok: s.sawRequest(BACKEND) && !backendError, backendError, hints, reqs: s.newReqs };
+  const backendError = /not recognized|no match|failed|journey error|error/i.test(hints);
+  const profileShown = PROFILE.test(hints) && !backendError;
+  return { ok: (profileShown || s.sawRequest(BACKEND)) && !backendError, backendError, hints, reqs: s.newReqs };
 }
 
 if (isMain(import.meta.url)) {

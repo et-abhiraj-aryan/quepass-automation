@@ -10,7 +10,7 @@
 //
 // Journeys are the feature cards on the landing page (Platform Registration,
 // Authenticate, Transaction, …). See ../README.md.
-import { chromium } from 'playwright';
+import { chromium, firefox, webkit } from 'playwright';
 import fs from 'fs';
 import path from 'path';
 import { pathToFileURL } from 'url';
@@ -205,9 +205,18 @@ export class Session {
   static async launch(opts = {}) {
     const s = new Session(opts);
     const faceDevice = ensureFakeDeviceY4M(opts.faceDevice || DEFAULT_FACE_Y4M);
-    s.browser = await chromium.launch({
-      headless: opts.headless ?? false,
-      args: [
+    // OPT-IN engine: BROWSER_ENGINE=chromium|firefox|webkit (default chromium).
+    // Firefox/WebKit are different engines — their camera + GPU behavior differs,
+    // useful for isolating whether "Couldn't start the scanner" is Chromium-specific.
+    const engineName = (opts.engine || process.env.BROWSER_ENGINE || 'chromium').toLowerCase();
+    const ENGINES = { chromium, firefox, webkit };
+    const engine = ENGINES[engineName] || chromium;
+
+    const launchOpts = { headless: opts.headless ?? false };
+    if (engineName === 'chromium') {
+      // The --use-fake-*-for-media-stream flags are Chromium-only; Firefox/WebKit
+      // rely purely on our getUserMedia->canvas override in the init script.
+      launchOpts.args = [
         '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream',
         `--use-file-for-fake-video-capture=${faceDevice}`,
         // Keep the canvas-camera animation loop running at full rate even when the
@@ -216,12 +225,26 @@ export class Session {
         '--disable-background-timer-throttling',
         '--disable-renderer-backgrounding',
         '--disable-backgrounding-occluded-windows',
-      ],
-    });
+      ];
+      // OPT-IN: real installed Chrome (hardware GPU) via BROWSER_CHANNEL=chrome, and/or
+      // force GPU on bundled Chromium via GPU=1. The SDK's on-device scanner models
+      // compile under WebGL/WebGPU; Chromium's default software renderer makes that
+      // cold prep slow and sometimes fail ("Couldn't start the scanner").
+      const channel = opts.channel || process.env.BROWSER_CHANNEL;
+      if (channel) launchOpts.channel = channel;
+      if (opts.gpu ?? (process.env.GPU === '1')) {
+        launchOpts.args.push('--ignore-gpu-blocklist', '--enable-gpu-rasterization', '--enable-zero-copy', '--enable-unsafe-webgpu');
+        if (launchOpts.headless) launchOpts.args.push('--headless=new'); // new headless supports the GPU stack
+      }
+    }
+    s.engineName = engineName;
+    s.browser = await engine.launch(launchOpts);
     // Reuse a saved session (persisted credentials) so configure() can skip the
     // manual settings flow. SDK_STATE (or opts.statePath) points at the file.
     s.statePath = opts.statePath || process.env.SDK_STATE || '.sdk-state.json';
-    const ctxOpts = { permissions: ['camera'] };
+    // 'camera' permission grant is a Chromium feature; Firefox/WebKit reject it and
+    // don't need it (our init script replaces getUserMedia with a canvas stream).
+    const ctxOpts = engineName === 'chromium' ? { permissions: ['camera'] } : {};
     if (s.statePath && fs.existsSync(path.resolve(s.statePath))) ctxOpts.storageState = path.resolve(s.statePath);
     s.ctx = await s.browser.newContext(ctxOpts);
     await s.ctx.addInitScript(initScript);
@@ -272,7 +295,7 @@ export class Session {
   async hints() {
     return (await this.page.$$eval('body *', (els) => {
       const t = els.map((e) => (e.childElementCount === 0 ? (e.textContent || '').trim() : '')).filter((s) => s && s.length < 60);
-      return [...new Set(t)].filter((s) => /steady|hold|move|closer|farther|detect|align|scan|captur|process|wait|fail|error|retry|success|good|analy|prepar|selecting|smile|look|turn|blink|liveness|complete|signed|verif|match|found|no\s|uid|result/i.test(s));
+      return [...new Set(t)].filter((s) => /steady|hold|move|closer|farther|detect|align|scan|captur|process|wait|fail|error|retry|success|good|analy|prepar|selecting|searching|profile|position|welcome|granted|denied|smile|look|turn|blink|liveness|complete|signed|verif|match|found|no\s|uid|result/i.test(s));
     })).join(' | ');
   }
 
@@ -341,7 +364,18 @@ export class Session {
   }
 
   /** Click a feature card's action button (its name as shown on the landing page). */
-  async openFeature(buttonName) { await this.page.getByRole('button', { name: buttonName }).first().click(); }
+  async openFeature(buttonName) {
+    // The grid button can be briefly DISABLED while the page settles (e.g. right
+    // after a Settings/Gov-Verification toggle, or while a prior journey's screen
+    // is still tearing down). Clicking it then times out, so wait for enabled.
+    const btn = this.page.getByRole('button', { name: buttonName }).first();
+    await btn.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
+    for (let i = 0; i < 30; i++) { // up to ~15s for it to become enabled
+      if (!(await btn.isDisabled().catch(() => true))) break;
+      await this.page.waitForTimeout(500);
+    }
+    await btn.click({ timeout: 10000 });
+  }
 
   /** Open the Settings panel. After a successful init the entry point is a gear
    *  "Open settings" button; before init it's "Update Settings". */
@@ -375,15 +409,38 @@ export class Session {
    * flow again — it only triggers the cheap automatic re-init (handshake/Init/
    * GetConfiguration). Returns true when the grid is visible.
    */
+  /** Click the SDK error screen's "Back to Home" control if it is showing.
+   *  The control may be a button OR a link, and the label varies, so try several
+   *  names across both roles. Returns true if something was found and clicked. */
+  async clickBackToHome() {
+    const NAME = /back to home|back home|go to home|return home|return to home|go home|back to dashboard|^home$/i;
+    for (const role of ['button', 'link']) {
+      const el = this.page.getByRole(role, { name: NAME }).first();
+      if (await el.count().catch(() => 0)) {
+        await el.click({ timeout: 4000 }).catch(() => {});
+        await this.page.waitForTimeout(400);
+        return true;
+      }
+    }
+    // Last resort: any clickable element whose visible text is a home/back label.
+    const byText = this.page.getByText(NAME, { exact: false }).first();
+    if (await byText.count().catch(() => 0)) {
+      await byText.click({ timeout: 4000 }).catch(() => {});
+      await this.page.waitForTimeout(400);
+      return true;
+    }
+    // Not found — log what IS on screen so we can learn the real label.
+    const btns = await this.page.getByRole('button').allInnerTexts().catch(() => []);
+    const links = await this.page.getByRole('link').allInnerTexts().catch(() => []);
+    this.log(`  [back-to-home] not found. buttons=${JSON.stringify(btns)} links=${JSON.stringify(links)}`);
+    return false;
+  }
+
   async home(minCards = 12, tries = 10) {
     const count = () => this.page.$$eval('h3', (e) => e.length).catch(() => 0);
     // If the journey dead-ended on the error screen, the fastest way back to the
     // grid is its own "Back to Home" button — click it before anything else.
-    const bth = this.page.getByRole('button', { name: /back to home/i }).first();
-    if (await bth.count().catch(() => 0)) {
-      await bth.click({ timeout: 4000 }).catch(() => {});
-      await this.page.waitForTimeout(400);
-    }
+    await this.clickBackToHome();
     if ((await count()) >= minCards) return true;
     // Client-side route to the grid: pushState + popstate makes the SPA render
     // the landing page WITHOUT a reload, so there is NO SDK re-init — instant.
@@ -427,7 +484,16 @@ export class Session {
 
   /** Select an event from a "Choose an event" dropdown. */
   async chooseEvent(eventName) {
-    await this.click('Choose an event');
+    // The "Choose an event" dropdown stays DISABLED until the events list loads
+    // (GetEvents). Clicking it while disabled times out ("element is not enabled"),
+    // so wait for it to become enabled first.
+    const dd = this.page.getByRole('button', { name: /choose an event/i }).first();
+    await dd.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
+    for (let i = 0; i < 40; i++) { // up to ~20s for events to load
+      if (!(await dd.isDisabled().catch(() => true))) break;
+      await this.page.waitForTimeout(500);
+    }
+    await dd.click({ timeout: 8000 }).catch(() => {});
     await this.page.waitForTimeout(800);
     const opt = this.page.getByText(eventName, { exact: true });
     if (await opt.count().catch(() => 0)) await opt.first().click({ timeout: 6000 });
@@ -455,9 +521,16 @@ export class Session {
    *  recorded in the wrong orientation for the scanner. */
   async injectVideo(videoPath, mode = 'contain', zoom = 1, rotate = 0, rate = 1) {
     const u = dataUrl(videoPath); // built in Node (reads the file), passed into the page
-    await this.page.evaluate(async ({ u, m, z, r, pr }) => {
-      window.__setZoom(z); window.__setRotate(r); await window.__setCameraVideo(u, m, pr);
-    }, { u, m: mode, z: zoom, r: rotate, pr: rate });
+    try {
+      await this.page.evaluate(async ({ u, m, z, r, pr }) => {
+        window.__setZoom(z); window.__setRotate(r); await window.__setCameraVideo(u, m, pr);
+      }, { u, m: mode, z: zoom, r: rotate, pr: rate });
+    } catch (e) {
+      // The SDK may navigate (e.g. to its error screen) exactly as we inject,
+      // destroying the execution context. That's not an injection failure — the
+      // surrounding wait/retry will observe the new screen. Swallow only that.
+      if (!/Execution context was destroyed|navigation|Target closed|detached/i.test(e.message || '')) throw e;
+    }
   }
 
   /**
@@ -548,8 +621,21 @@ export class Session {
   }
 
   async click(name, { exact = false, timeout = 10000, optional = false } = {}) {
-    try { await this.page.getByRole('button', { name, exact }).first().click({ timeout }); return true; }
-    catch (e) { if (optional) return false; throw e; }
+    const target = this.page.getByRole('button', { name, exact }).first();
+    if (!optional) { await target.click({ timeout }); return true; }
+    // Optional click: poll for the button, but BAIL THE MOMENT the SDK error screen
+    // appears instead of waiting out the whole timeout. This stops journeys from
+    // lingering ~15s on a dead "A journey error occurred" screen before returning,
+    // so the runner can click "Back to Home" and move on immediately.
+    const start = Date.now();
+    while (Date.now() - start < timeout) {
+      if (await target.count().catch(() => 0)) {
+        try { await target.click({ timeout: 2000 }); return true; } catch { /* re-render; retry */ }
+      }
+      if (await this.onErrorScreen().catch(() => false)) return false; // dead-end — stop waiting
+      await this.page.waitForTimeout(250);
+    }
+    return false;
   }
 }
 
