@@ -34,6 +34,14 @@ export const EXPRESS = {
   country: process.env.EXPRESS_COUNTRY || 'Central African Republic',
 };
 
+// All Express Verification document-type flows to exercise. Numbers are the
+// VERIFIED QA credentials documented above — do NOT change them.
+export const EXPRESS_DOCS = {
+  'EID (IDN)': { number: '784300000000022' },
+  'Passport': { number: '900000000027', country: 'Central African Republic' },
+  'Unified Number (UN)': { number: '-2' },
+};
+
 // Manual Entry registration (Platform Registration → Manual Entry) requires
 // Gov Verification enabled (Settings → Mode → Gov Verification). It validates
 // the typed number against government records, so it uses the SAME QA numbers as

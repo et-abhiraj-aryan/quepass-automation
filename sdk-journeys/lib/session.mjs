@@ -37,10 +37,23 @@ export function loadEnv(envPath = '.env') {
 }
 
 export const b64 = (p) => fs.readFileSync(path.resolve(p)).toString('base64');
-export const dataUrl = (p) => `data:video/mp4;base64,${b64(p)}`;
+// Cache the (potentially multi-MB) base64 data URL per file — injectVideo is
+// called several times per journey, and re-reading + re-encoding a 5 MB clip each
+// time is a big chunk of the "clip took so long to load" delay.
+const _dataUrlCache = new Map();
+export const dataUrl = (p) => {
+  const abs = path.resolve(p);
+  let u = _dataUrlCache.get(abs);
+  if (!u) { u = `data:video/mp4;base64,${fs.readFileSync(abs).toString('base64')}`; _dataUrlCache.set(abs, u); }
+  return u;
+};
 
-// Default fake-device file (any valid y4m; our canvas layer overrides it on demand).
-const DEFAULT_FACE_Y4M = path.resolve('fixtures/media/face.y4m');
+// Default fake-device file: a neutral grey y4m, ALWAYS auto-generated (see
+// ensureFakeDeviceY4M). The canvas injection layer overrides the real camera
+// content, so this file's only job is to be a valid, non-identifying device.
+// Deliberately NOT face.y4m — that name may hold a recorded face clip, and if any
+// getUserMedia ever fell back to the device it would leak that face.
+const DEFAULT_FACE_Y4M = path.resolve('fixtures/media/fake-device.y4m');
 
 /**
  * Ensure a valid y4m exists for Chromium's --use-file-for-fake-video-capture.
@@ -147,13 +160,21 @@ function initScript() {
   });
   const relax = (v) => (v && typeof v === 'object' && 'exact' in v ? { ideal: v.exact } : v);
   function fakeGUM(c) {
+    const wantsVideo = !!(c && c.video);
     if (c && typeof c.video === 'object') {
       const v = { ...c.video };
       for (const k of ['width', 'height', 'frameRate', 'aspectRatio']) if (k in v) v[k] = relax(v[k]);
       delete v.deviceId; delete v.facingMode; c = { ...c, video: v };
     }
-    if (cv) return Promise.resolve(cv.captureStream(30));
-    return origGUM.call(this, c);
+    // Audio-only (or no-video) requests pass through untouched.
+    if (!wantsVideo) return origGUM.call(this, c);
+    // ALWAYS serve the injection canvas for any video request. Never fall back to
+    // the underlying fake-device file: a retake that reopens the camera fires a
+    // fresh getUserMedia, and if we fell through to the device the raw clip would
+    // show through (e.g. a real face) until the step re-injects. Build the canvas
+    // on demand if it doesn't exist yet so there is never a frame without it.
+    ensure();
+    return Promise.resolve(cv.captureStream(30));
   }
   Object.defineProperty(fakeGUM, 'name', { value: 'getUserMedia' });
   Object.defineProperty(proto, 'getUserMedia', { value: fakeGUM, writable: true, configurable: true });
@@ -168,6 +189,11 @@ function initScript() {
 
 /** Thrown when the on-device scanner models stall; runWithRetry restarts the session. */
 export class ModelStall extends Error { constructor(where) { super(`model-prep stall >5s at ${where}`); this.name = 'ModelStall'; } }
+
+// Terminal failure screens the SDK dead-ends on. Seeing any of these means the
+// journey has failed — bail IMMEDIATELY instead of waiting out a timeout, so a
+// failing test costs seconds, not minutes (automation should be fast).
+const ERROR_SCREEN = /journey error occurred|back to home|verification failed|couldn't start the scanner|could ?n't start|something went wrong|please try again|unable to process|request failed/i;
 
 /**
  * A live SDK session: a headed/headless browser already launched with the fake
@@ -210,6 +236,23 @@ export class Session {
         if (p && !boiler.test(p)) { s.newReqs.push(p); if (opts.logNet !== false) console.log(`   >>> ${r.method()} v1/${p}`); }
       }
     });
+    // Capture the backend journey id (shown in the report so a failure can be
+    // traced in the platform logs). TriggerJourney starts a journey and returns
+    // its id; other endpoints echo it back too.
+    s.journeyId = null;
+    s.page.on('response', async (r) => {
+      const u = r.url();
+      if (!u.includes('quepass.ae/v1')) return;
+      if (!/TriggerJourney|StartJourney|CreateJourney/i.test(u) && s.journeyId) return;
+      try {
+        const ct = (r.headers()['content-type'] || '');
+        if (!ct.includes('json')) return;
+        const body = await r.json();
+        const id = body?.journeyId || body?.journey_id || body?.data?.journeyId ||
+          body?.data?.journey_id || body?.result?.journeyId || body?.id;
+        if (id && typeof id === 'string') s.journeyId = id;
+      } catch { /* body unavailable / not json */ }
+    });
     return s;
   }
 
@@ -237,19 +280,32 @@ export class Session {
    * Poll until `predicate(hintText)` is true. Throws ModelStall if the scanner
    * model-prep hint persists >5s. Returns 'OK' | 'TIMEOUT'.
    */
-  async waitUntil(predicate, { label = 'step', timeoutMs = 45000 } = {}) {
+  async waitUntil(predicate, { label = 'step', timeoutMs = 45000, failFast = true } = {}) {
     const start = Date.now(); let modelStart = 0;
     while (Date.now() - start < timeoutMs) {
       let h = '';
       try { h = await this.hints(); } catch { await this.page.waitForTimeout(400); continue; }
+      // Bail immediately when the SDK dead-ends on its error screen ("A journey
+      // error occurred" / "Back to Home") — no point waiting out the full timeout.
+      if (failFast && ERROR_SCREEN.test(h) && !(await predicate(h))) return 'ERROR';
+      // "Preparing scanner models" is normal on a COLD start (first scan of a
+      // fresh session) and can legitimately take ~15-20s. Only treat it as a true
+      // stall if it persists well beyond that, so we don't needlessly rebuild the
+      // session (which just cold-starts the models all over again).
       if (/Preparing scanner models/i.test(h)) {
         if (!modelStart) modelStart = Date.now();
-        else if (Date.now() - modelStart > 5000) throw new ModelStall(label);
+        else if (Date.now() - modelStart > 30000) throw new ModelStall(label);
       } else modelStart = 0;
       if (await predicate(h)) return 'OK';
-      await this.page.waitForTimeout(1000);
+      await this.page.waitForTimeout(800);
     }
     return 'TIMEOUT';
+  }
+
+  /** Return true if the SDK is sitting on its terminal error screen. */
+  async onErrorScreen() {
+    const h = await this.hints().catch(() => '');
+    return ERROR_SCREEN.test(h);
   }
 
   /** Credentials-only config: the path that actually initializes the SDK.
@@ -321,6 +377,13 @@ export class Session {
    */
   async home(minCards = 12, tries = 10) {
     const count = () => this.page.$$eval('h3', (e) => e.length).catch(() => 0);
+    // If the journey dead-ended on the error screen, the fastest way back to the
+    // grid is its own "Back to Home" button — click it before anything else.
+    const bth = this.page.getByRole('button', { name: /back to home/i }).first();
+    if (await bth.count().catch(() => 0)) {
+      await bth.click({ timeout: 4000 }).catch(() => {});
+      await this.page.waitForTimeout(400);
+    }
     if ((await count()) >= minCards) return true;
     // Client-side route to the grid: pushState + popstate makes the SPA render
     // the landing page WITHOUT a reload, so there is NO SDK re-init — instant.
@@ -343,9 +406,23 @@ export class Session {
 
   /** Open a feature by its card heading (robust for duplicate button labels like "Start"). */
   async openCard(cardHeading) {
-    const btn = this.page.locator(`xpath=(//h3[normalize-space()=${JSON.stringify(cardHeading)}]/following::button[1])[1]`);
-    await btn.scrollIntoViewIfNeeded({ timeout: 6000 });
-    await btn.click({ timeout: 10000 });
+    const sel = `xpath=(//h3[normalize-space()=${JSON.stringify(cardHeading)}]/following::button[1])[1]`;
+    // Re-resolve the locator each attempt: the kiosk view can re-render between
+    // scroll and click, detaching the element ("not attached to the DOM").
+    let lastErr;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const btn = this.page.locator(sel);
+        await btn.scrollIntoViewIfNeeded({ timeout: 6000 }).catch(() => {}); // click auto-scrolls; tolerate detach here
+        await btn.click({ timeout: 10000 });
+        return;
+      } catch (e) {
+        lastErr = e;
+        if (!/not attached to the DOM|detached|Element is not/i.test(e.message || '')) throw e;
+        await this.page.waitForTimeout(500); // let the re-render settle, then retry
+      }
+    }
+    throw lastErr;
   }
 
   /** Select an event from a "Choose an event" dropdown. */
@@ -383,6 +460,29 @@ export class Session {
     }, { u, m: mode, z: zoom, r: rotate, pr: rate });
   }
 
+  /**
+   * Scan a document side from a looping clip, retaking if it doesn't capture.
+   * Injects the clip and waits for `success(hints)`; on timeout (the scanner
+   * never locked) or a "retake" prompt, re-injects and tries again, up to `tries`.
+   * Returns 'OK' | 'ERROR' (SDK error screen) | 'TIMEOUT'.
+   */
+  async scanDoc(videoPath, success, { mode = 'contain', zoom = 1, rotate = 0, rate = 1, tries = 2, perTryMs = 22000 } = {}) {
+    for (let i = 0; i < tries; i++) {
+      await this.injectVideo(videoPath, mode, zoom, rotate, rate);
+      // The first try of a fresh session also absorbs cold "Preparing scanner
+      // models" (~15-20s); retries are fast-fail since the models are warm by then.
+      const budget = i === 0 ? Math.max(perTryMs, 45000) : perTryMs;
+      const r = await this.waitUntil((h) => success(h) || /please retake|did not meet/i.test(h), { label: 'doc-scan', timeoutMs: budget });
+      if (r === 'ERROR') return 'ERROR';
+      if (r === 'OK' && success(await this.hints())) return 'OK';
+      // Not captured (timeout) or a retake prompt — click Retake if offered, then re-inject.
+      await this.click(/retake|re-?scan|try again/i, { optional: true });
+      await this.page.waitForTimeout(700);
+      this.log(`  doc scan retake ${i + 1}/${tries}`);
+    }
+    return 'TIMEOUT';
+  }
+
   /** Inject a still image (e.g. a QR code) as the camera content. */
   async injectImage(imagePath) {
     const p = path.resolve(imagePath);
@@ -412,7 +512,7 @@ export class Session {
    * (a new backend request fires) or the watch window elapses — the caller's
    * waitUntil then confirms the specific success signal.
    */
-  async captureFace(faceVideo, mode = 'contain', { retakes = 4, watchMs = 30000 } = {}) {
+  async captureFace(faceVideo, mode = 'contain', { retakes = 2, watchMs = 20000 } = {}) {
     // Start from the default canvas state every time, so the capture stream always
     // begins identically regardless of a previous journey's fill resize.
     await this.page.evaluate(() => window.__resetCanvas());
@@ -427,7 +527,9 @@ export class Session {
     let used = 0;
     while (Date.now() - start < watchMs) {
       if (this.newReqs.length > base) return; // capture submitted to the backend
-      if ((await retakeBtn().count().catch(() => 0)) && used < retakes) {
+      if (await this.onErrorScreen()) return;  // SDK dead-ended — stop immediately
+      const hasRetake = await retakeBtn().count().catch(() => 0);
+      if (hasRetake && used < retakes) {
         used++;
         this.log(`  capture did not meet criteria -> retake ${used}/${retakes}`);
         await retakeBtn().click({ timeout: 5000 }).catch(() => {});
@@ -435,6 +537,11 @@ export class Session {
         await this.injectVideo(faceVideo, mode); // re-assert the face on the reopened camera
         await this.click(/Start Face Capture|Capture|Start/, { optional: true });
         await this.page.waitForTimeout(500);
+      } else if (hasRetake && used >= retakes) {
+        // Retakes exhausted and it STILL wants a retake — it won't submit. Don't
+        // idle until watchMs; give up now so the journey fails fast.
+        this.log('  capture retakes exhausted -> give up');
+        return;
       }
       await this.page.waitForTimeout(700);
     }

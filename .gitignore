@@ -18,6 +18,9 @@ node_modules/
 # Downloads produced by tests
 /downloads/
 
+# Generated HTML run reports (opened in the browser after each suite run)
+/reports/
+
 # Large generated fake-camera videos (regenerate via fixtures/media/build-face.*)
 fixtures/media/*.y4m
 # Stray source clips in the project root (canonical copies live in fixtures/media/)

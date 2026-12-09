@@ -6,12 +6,12 @@ import { MEDIA } from './lib/config.mjs';
 
 export async function kioskFaceCheckin(s, env) {
   await s.page.evaluate(() => window.__ensureCanvas());
-  await s.injectVideo(MEDIA.faceVideo);
+  await s.injectVideo(MEDIA.faceVideoVerify, 'fill');
   await s.openCard('Kiosk Face Check-in');
   await s.page.waitForTimeout(1200);
   await s.chooseEvent(env.eventName);
   await s.page.waitForTimeout(800);
-  await s.injectVideo(MEDIA.faceVideo); // re-assert once the scanner view mounts
+  await s.injectVideo(MEDIA.faceVideoVerify, 'fill'); // re-assert once the scanner view mounts
 
   await s.waitUntil(
     (h) => /checked[- ]?in|success|complete|welcome|already|Failed|error|not registered|no match/i.test(h) ||

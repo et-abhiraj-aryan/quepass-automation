@@ -6,10 +6,10 @@ import { MEDIA } from './lib/config.mjs';
 
 export async function secureKiosk(s) {
   await s.page.evaluate(() => window.__ensureCanvas());
-  await s.injectVideo(MEDIA.faceVideo);
+  await s.injectVideo(MEDIA.faceVideoVerify, 'fill');
   await s.openCard('Secure Kiosk');
   await s.page.waitForTimeout(1500);
-  await s.injectVideo(MEDIA.faceVideo);
+  await s.injectVideo(MEDIA.faceVideoVerify, 'fill');
 
   await s.waitUntil(
     (h) => /welcome|verified|match|found|success|hello|granted|Failed|error|not recognized|no match|denied/i.test(h) ||

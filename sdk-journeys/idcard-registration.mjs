@@ -16,45 +16,47 @@ export async function idCardRegistration(s) {
   await s.page.getByRole('button', { name: /^ID Card/i }).first().click({ timeout: 6000 });
   await s.page.waitForTimeout(1000);
 
-  // Front side.
+  // Front side (landscape & upright, rot 0). scanDoc retakes if it doesn't lock.
   await s.page.evaluate(() => window.__ensureCanvas());
   await s.click('Open Camera');
-  await s.page.waitForTimeout(1200);
-  // Front clip is landscape & upright (rot 0) — inject the moving clip and let
-  // the scanner lock on a steady, aligned frame.
-  await s.injectVideo(MEDIA.idFrontVideo, 'contain', 1, 0);
-  if ((await s.waitUntil((h) => /captur/i.test(h), { label: 'id-front', timeoutMs: 70000 })) !== 'OK')
-    return { ok: false, where: 'id-front', hints: await s.hints() };
+  await s.page.waitForTimeout(1000);
+  let r = await s.scanDoc(MEDIA.idFrontVideo, (h) => /captur/i.test(h), { mode: 'contain', rotate: 0 });
+  if (r !== 'OK') return { ok: false, where: 'id-front', hints: await s.hints(), reqs: s.newReqs };
   lap('front captured');
-  await s.page.waitForTimeout(2000); // advance to the Back side
+  await s.page.waitForTimeout(1500); // advance to the Back side
 
-  // Back side. The back clip is recorded landscape but upside-down, so rotate 180
-  // to present the MRZ upright — inject the moving clip and let the scanner lock.
-  await s.injectVideo(MEDIA.idBackVideo, 'contain', 1, 180);
-  if ((await s.waitUntil(
-    (h) => s.sawRequest(/AnalyzeIDCard|Analyze|VerifyAndSearch/i),
-    { label: 'id-back', timeoutMs: 70000 })) !== 'OK')
-    return { ok: false, where: 'id-back', hints: await s.hints() };
+  // Back side (landscape but upside-down, rot 180). scanDoc retakes on failure.
+  r = await s.scanDoc(MEDIA.idBackVideo, () => s.sawRequest(/AnalyzeIDCard|Analyze|VerifyAndSearch/i), { mode: 'contain', rotate: 180 });
+  if (r !== 'OK') return { ok: false, where: 'id-back', hints: await s.hints(), reqs: s.newReqs };
   lap('back captured (AnalyzeIDCard fired)');
-  // After both sides, the SDK processes the document ("Please wait while we
-  // process your document...") then advances to the face step. Wait that out.
-  await s.waitUntil(
-    (h) => /face|liveness|look|center|position|smile|start face/i.test(h) && !/process/i.test(h),
-    { label: 'id-doc-processing', timeoutMs: 45000 }
-  );
-  await s.page.waitForTimeout(1500);
 
-  // Face step (same as passport registration: inject the face clip, start capture).
-  await s.click('Continue', { optional: true });
-  await s.page.waitForTimeout(1500);
-  await s.injectVideo(MEDIA.faceVideo, 'contain');
-  await s.click('Start Face Capture', { optional: true });
+  // After the back scan the SDK shows a document-review / extracted-data screen
+  // with a Continue button — the FACE step only appears once that's clicked. So
+  // don't wait for the face prompt first (that deadlocks): actively click
+  // Continue/Next/Proceed to walk through the review screen(s) until the face
+  // step is reached (a "Start Face Capture" button, or face-prompt text).
+  const faceReady = async () => {
+    if (await s.page.getByRole('button', { name: /start face capture/i }).count().catch(() => 0)) return true;
+    const h = await s.hints().catch(() => '');
+    return /start face|face capture|look|center|position|smile/i.test(h) && !/process/i.test(h);
+  };
+  for (let i = 0; i < 12; i++) {
+    if (await faceReady()) break;
+    // Click whatever advances the review screen, if present.
+    const advanced = await s.click(/^(Continue|Next|Proceed|Confirm)$/i, { optional: true, timeout: 2500 });
+    s.log(`  advancing review ${i + 1}: ${advanced ? 'clicked continue' : 'waiting'} | ${(await s.hints().catch(() => '')).slice(0, 80)}`);
+    await s.page.waitForTimeout(advanced ? 900 : 1500);
+    if (await s.onErrorScreen()) return { ok: false, where: 'id-doc-review', hints: await s.hints(), reqs: s.newReqs };
+  }
+  lap('advancing to face');
+  // captureFace clicks "Start Face Capture", injects the face clip, and retakes.
+  await s.captureFace(MEDIA.faceVideo, 'contain');
   if ((await s.waitUntil(
-    (h) => /Face [Cc]aptur/.test(h) || s.sawRequest(/VerifyAndSearch|CheckFaceLiveness/),
-    { label: 'id-face', timeoutMs: 70000 })) !== 'OK')
-    return { ok: false, where: 'id-face', hints: await s.hints() };
+    (h) => /Face [Cc]aptur|verification successful/i.test(h) || s.sawRequest(/VerifyAndSearch|CheckFaceLiveness/),
+    { label: 'id-face', timeoutMs: 60000 })) !== 'OK')
+    return { ok: false, where: 'id-face', hints: await s.hints(), reqs: s.newReqs };
   lap('face captured');
-  await s.page.waitForTimeout(1200);
+  await s.page.waitForTimeout(1000);
   await s.click('Continue', { optional: true });
 
   // Terminal state. Two valid outcomes:

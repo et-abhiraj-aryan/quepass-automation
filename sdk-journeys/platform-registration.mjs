@@ -12,22 +12,27 @@ export async function platformRegistration(s) {
   await s.click('Start Verification');
   await s.click('Passport International');
 
-  // Document step: inject the passport VIDEO, wait for on-device capture.
-  await s.openCameraWithVideo('Open Camera', MEDIA.passportVideo, 'contain');
-  if ((await s.waitUntil((h) => /Passport [Cc]aptur/.test(h), { label: 'passport' })) !== 'OK')
-    return { ok: false, where: 'passport', hints: await s.hints() };
+  // Document step: inject the passport VIDEO, wait for on-device capture (retaking
+  // if it doesn't lock), then advance.
+  await s.page.evaluate(() => window.__ensureCanvas());
+  await s.click('Open Camera');
+  await s.page.waitForTimeout(1000);
+  // Faster playback cycles the clip's steady/aligned frame past the scanner more
+  // often, so it locks sooner (or fails fast instead of hanging on a long timeout).
+  if ((await s.scanDoc(MEDIA.passportVideo, (h) => /Passport [Cc]aptur/.test(h), { mode: 'contain', rate: 2 })) !== 'OK')
+    return { ok: false, where: 'passport', hints: await s.hints(), reqs: s.newReqs };
   s.log('  passport captured');
-  await s.page.waitForTimeout(1200); // let the "Document verified" screen settle its Continue button
-  await s.click('Continue', { timeout: 20000 });
+  await s.page.waitForTimeout(1000); // let the "Document verified" screen settle its Continue button
+  await s.click('Continue', { timeout: 15000, optional: true });
 
-  // Face step: inject the face VIDEO, capture + liveness (CheckFaceLiveness/VerifyAndSearch).
-  await s.injectVideo(MEDIA.faceVideo, 'contain');
-  await s.click('Start Face Capture');
+  // Face step: capture + liveness (CheckFaceLiveness/VerifyAndSearch). captureFace
+  // clicks "Start Face Capture", injects the (frozen) face clip, and retakes.
+  await s.captureFace(MEDIA.faceVideo, 'contain');
   if ((await s.waitUntil((h) => /Face [Cc]aptur/.test(h) || s.sawRequest(/VerifyAndSearch/), { label: 'face', timeoutMs: 60000 })) !== 'OK')
-    return { ok: false, where: 'face', hints: await s.hints() };
+    return { ok: false, where: 'face', hints: await s.hints(), reqs: s.newReqs };
   s.log('  face captured');
-  await s.page.waitForTimeout(1200); // "Liveness confirmed" screen settle
-  await s.click('Continue', { timeout: 20000 });
+  await s.page.waitForTimeout(1000); // "Liveness confirmed" screen settle
+  await s.click('Continue', { timeout: 15000, optional: true });
 
   // Review & Submit -> Signup -> the final user-details screen (GetUserDetails).
   await s.click('Submit Verification', { exact: false });
