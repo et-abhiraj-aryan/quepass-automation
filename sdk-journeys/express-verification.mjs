@@ -55,21 +55,33 @@ export async function expressVerification(s, env, docType = EXPRESS.docType) {
   await s.page.waitForTimeout(400);
 
   // The face-liveness step auto-starts right after Continue (no camera button).
-  // Mirror authentication: reset to the default canvas, open the camera (Continue),
-  // THEN inject the SAME clip authentication uses. Injecting before the camera
-  // opens makes the liveness fail to lock ("Please ensure face is clear").
+  // Inject the SAME clip Authentication uses, in the SAME 'fill' framing — this is
+  // exactly what the probe did when it reached the GetUserDetails summary, so the
+  // face is framed identically to authentication (NOT a zoomed-in clip).
   await s.page.evaluate(() => window.__resetCanvas());
   await s.click('Continue');
   await s.page.waitForTimeout(1500);
   await s.injectVideo(MEDIA.faceVideoVerify, 'fill');
 
+  // Face liveness -> ExpressVerification.
   await s.waitUntil(
     (h) => /verified|success|complete|match|found|Failed|error/i.test(h) || s.sawRequest(/ExpressVerification|GetUserDetails/),
     { label: 'express', timeoutMs: 60000 }
   );
+  // Don't stop at ExpressVerification — the SDK then auto-loads the final profile
+  // SUMMARY (GetUserDetails), which is the real "verification successful" result.
+  // Wait for that summary to render so we confirm the full flow completed.
+  const PROFILE = /platform data|customer platform record|biometric data|gov data|loading profile|full name/i;
+  await s.waitUntil(
+    (h) => s.sawRequest(/GetUserDetails\//) || PROFILE.test(h),
+    { label: 'express-profile', timeoutMs: 30000, failFast: false }
+  ).catch(() => {});
+  await s.page.waitForTimeout(1000); // let the profile summary render
   const hints = await s.hints();
-  const backendError = /Failed|journey error/i.test(hints);
-  return { ok: s.sawRequest(/ExpressVerification/) && !backendError, backendError, docType, hints, reqs: s.newReqs };
+  const backendError = /Failed|journey error|error/i.test(hints) && !PROFILE.test(hints);
+  const uid = (s.newReqs.find((p) => /GetUserDetails\//.test(p)) || '').split('GetUserDetails/')[1] || null;
+  // Success = verification ran AND the profile summary loaded (GetUserDetails).
+  return { ok: s.sawRequest(/ExpressVerification/) && s.sawRequest(/GetUserDetails\//) && !backendError, backendError, uid, docType, hints, reqs: s.newReqs };
 }
 
 if (isMain(import.meta.url)) {
